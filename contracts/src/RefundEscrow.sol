@@ -121,6 +121,8 @@ contract RefundEscrow is EIP712 {
     mapping(address merchant => address) public quoteSigner;
     mapping(address merchant => Bond) private _bonds;
     mapping(address merchant => uint256) public advancedCost;
+    /// @notice Sum of `advancedCost` over all merchants: the pool's outstanding claims at cost.
+    uint256 public totalAdvancedCost;
     mapping(address merchant => mapping(address operator => Operator)) private _operators;
 
     // ---------------------------------------------------------------- events
@@ -344,6 +346,7 @@ contract RefundEscrow is EIP712 {
         o.claimHolder = pool;
         o.advancedCost = cost;
         advancedCost[merchant] = newAdvanced;
+        totalAdvancedCost += cost;
         emit ClaimAssigned(key, merchant, cost);
     }
 
@@ -476,6 +479,7 @@ contract RefundEscrow is EIP712 {
             b.total -= slashed;
             o.advancedCost -= costShare;
             advancedCost[o.merchant] -= costShare;
+            totalAdvancedCost -= costShare;
         }
 
         o.refunded += amount;
@@ -501,6 +505,7 @@ contract RefundEscrow is EIP712 {
         address to = o.claimHolder;
         if (o.advancedCost > 0) {
             advancedCost[o.merchant] -= o.advancedCost;
+            totalAdvancedCost -= o.advancedCost;
             o.advancedCost = 0;
         }
         _settle(o);
