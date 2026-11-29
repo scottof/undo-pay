@@ -15,3 +15,9 @@ contracts/cache/
 contracts/broadcast/
 
 .DS_Store
+
+# throwaway testnet keys for the evidence run (examples/src/demo-wallets.ts)
+examples/.demo-wallets.json
+
+# Vercel CLI project link
+.vercel

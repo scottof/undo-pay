@@ -1,0 +1,14 @@
+# Never upload secrets or local state to Vercel.
+.env*
+!**/.env.example
+examples/.demo-wallets.json
+.vercel
+
+# Build output and dependencies (Vercel installs and builds itself).
+node_modules
+**/node_modules
+web/.next
+contracts/out
+contracts/cache
+contracts/broadcast
+contracts/lib

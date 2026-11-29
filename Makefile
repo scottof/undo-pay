@@ -17,7 +17,7 @@ AMOUNT      ?= 100
 # `make fork` runs under its own chain ID so wallets and signatures never mix it up with the real testnet.
 FORK_CHAIN  := 440050
 
-.PHONY: help install build test test-fork check anvil fork deploy-local deploy-fork deploy-aevum deploy-undo-local deploy-undo-aevum mint deal dev
+.PHONY: help install build test test-fork check anvil fork deploy-local deploy-fork deploy-aevum deploy-undo-local deploy-undo-aevum demo-wallets demo-setup demo-evidence mint deal dev
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[36mmake %-14s\033[0m %s\n", $$1, $$2}'
@@ -69,6 +69,17 @@ deploy-undo-local: ## Deploy MockUSD8 + AdvancePool + RefundEscrow to `make anvi
 deploy-undo-aevum: ## Deploy AdvancePool + RefundEscrow to Aevum testnet. Needs ACCOUNT=<keystore name>
 	@test -n "$(ACCOUNT)" || (echo "Set ACCOUNT=<name>, e.g. ACCOUNT=aevum-deployer" && exit 1)
 	cd contracts && forge script script/DeployUndo.s.sol --rpc-url $(AEVUM_RPC) --broadcast --legacy --account $(ACCOUNT)
+
+demo-wallets: ## Create the throwaway wallets for the evidence run (examples/.demo-wallets.json)
+	pnpm --filter examples run demo-wallets
+
+demo-setup: ## Fund and approve the demo wallets from the pool owner. Needs ACCOUNT= and DEMO_*= (see demo-wallets)
+	@test -n "$(ACCOUNT)" || (echo "Set ACCOUNT=<name>, e.g. ACCOUNT=aevum-deployer" && exit 1)
+	cd contracts && DEMO_MERCHANT=$(DEMO_MERCHANT) DEMO_BUYER=$(DEMO_BUYER) DEMO_AGENT=$(DEMO_AGENT) DEMO_ARBITER=$(DEMO_ARBITER) DEMO_RELAYER=$(DEMO_RELAYER) \
+	  forge script script/SetupDemo.s.sol --rpc-url $(AEVUM_RPC) --broadcast --legacy --account $(ACCOUNT)
+
+demo-evidence: ## Run every flow on Aevum with the demo wallets and write docs/evidence.md (~17 min)
+	pnpm --filter examples run e2e-aevum
 
 mint: ## `make anvil` only: mint AMOUNT MockUSD8 to TO. Needs CHECKOUT=<address>
 	@test -n "$(TO)" -a -n "$(CHECKOUT)" || (echo "Usage: make mint TO=0x... CHECKOUT=0x... [AMOUNT=100]" && exit 1)
