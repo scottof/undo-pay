@@ -17,7 +17,7 @@ interface Check {
   action?: { label: string; href?: string; onClick?: () => void };
 }
 
-const DISCORD_FAUCET = "Verify in the QDay Discord, then run /faucet <your address> (1 tQDAY + 5 tUSD8, once). Docs › Get test tokens has the steps.";
+const DISCORD_FAUCET = "Verify in the QDay Discord, then run /faucet <your address> (1 tQDAY + 5 tUSD8, once). The README has the steps.";
 
 // Shown on a fork, where balances surprise people: they are the real testnet balances.
 const FORK_COPY = "Copied from Aevum testnet when the fork started. Spending it here doesn't touch the real testnet.";
@@ -26,7 +26,7 @@ export default function SetupPage() {
   const { net, select } = useNetwork();
   const appChain = net.chain;
   const chainMode = net.key;
-  const checkoutAddress = net.checkout;
+  const escrowAddress = net.escrow;
   const { address, isConnected, chainId, connector } = useAccount();
   const onChain = isConnected && chainId === appChain.id;
   const token = useToken();
@@ -40,7 +40,7 @@ export default function SetupPage() {
     chainId: appChain.id,
     query: { enabled: onChain && Boolean(token.address) },
   });
-  const code = useBytecode({ address: checkoutAddress, chainId: appChain.id, query: { enabled: Boolean(checkoutAddress) } });
+  const code = useBytecode({ address: escrowAddress, chainId: appChain.id, query: { enabled: Boolean(escrowAddress) } });
 
   // Wallets don't list tokens on custom networks by themselves. This asks the wallet to show it
   // on the network it is on now (the app's network, since the button only shows when onChain).
@@ -62,7 +62,7 @@ export default function SetupPage() {
       ? { title: "Wallet connected", status: "ok", value: short(address ?? ""), detail: `${connector?.name ?? "Wallet"} is connected.` }
       : { title: "Wallet connected", status: "bad", value: "not connected", detail: "Connect MetaMask, Rabby or any browser wallet with the button at the top right." },
     !isConnected
-      ? { title: "Network", status: "idle", value: "—", detail: `Needs ${appChain.name} (${appChain.id}).` }
+      ? { title: "Network", status: "idle", value: "-", detail: `Needs ${appChain.name} (${appChain.id}).` }
       : onChain
         ? { title: "Network", status: "ok", value: `chain ${appChain.id}`, detail: `Connected to ${appChain.rpcUrls.default.http[0]}.` }
         : {
@@ -73,26 +73,26 @@ export default function SetupPage() {
             action: { label: "Switch network", onClick: () => select(net.key) },
           },
     !onChain || gasValue === undefined
-      ? { title: `Gas (${appChain.nativeCurrency.symbol})`, status: "idle", value: "—", detail: "Pays for transactions. Gasless checkout doesn't need it." }
+      ? { title: `Gas (${appChain.nativeCurrency.symbol})`, status: "idle", value: "-", detail: "Pays for transactions. Gasless checkout doesn't need it." }
       : gasValue > 0n
         ? { title: `Gas (${appChain.nativeCurrency.symbol})`, status: "ok", value: `${Number(formatEther(gasValue)).toFixed(4)} ${appChain.nativeCurrency.symbol}`, detail: chainMode === "fork" ? FORK_COPY : "1 tQDAY covers hundreds of contract calls at 1 gwei." }
         : chainMode === "aevum"
           ? { title: "Gas (tQDAY)", status: "warn", value: "0 tQDAY", detail: DISCORD_FAUCET, action: { label: "Open web faucet", href: links.faucetWeb } }
           : { title: "Gas", status: "warn", value: "0", detail: chainMode === "fork" ? "Give yourself tQDAY and tUSD8 with `make deal TO=<address>`." : "Import one of anvil's default accounts into your wallet (local chain only)." },
     !onChain || tokenValue === undefined
-      ? { title: `${token.symbol} balance`, status: "idle", value: "—", detail: "The stablecoin the checkout uses (6 decimals)." }
+      ? { title: `${token.symbol} balance`, status: "idle", value: "-", detail: "The stablecoin the checkout uses (6 decimals)." }
       : tokenValue > 0n
         ? { title: `${token.symbol} balance`, status: "ok", value: `${formatUnits(tokenValue, token.decimals)} ${token.symbol}`, detail: chainMode === "fork" ? "Ready to pay. Also copied from Aevum testnet." : "Ready to pay.", action: addToken }
         : chainMode === "aevum"
           ? { title: "tUSD8 balance", status: "warn", value: "0 tUSD8", detail: DISCORD_FAUCET, action: addToken }
           : { title: `${token.symbol} balance`, status: "warn", value: "0", detail: chainMode === "fork" ? "On a fork, give yourself tUSD8 with `make deal TO=<address>`." : "MockUSD8 lets anyone mint: `make mint TO=<address>`.", action: addToken },
-    !checkoutAddress
-      ? { title: "Checkout contract", status: "warn", value: "not set", detail: chainMode === "aevum" ? "Deploy it with `make deploy-aevum`, then set NEXT_PUBLIC_CHECKOUT_AEVUM in web/.env.local." : chainMode === "fork" ? "Deploy it with `make deploy-fork`, then set NEXT_PUBLIC_CHECKOUT_FORK in web/.env.local." : "Deploy it with `make deploy-local`, then set NEXT_PUBLIC_CHECKOUT_LOCAL in web/.env.local." }
+    !escrowAddress
+      ? { title: "RefundEscrow", status: "warn", value: "not set", detail: `Deploy the pair (\`make deploy-undo-local\` on anvil), then set NEXT_PUBLIC_ESCROW_${chainMode.toUpperCase()} and NEXT_PUBLIC_POOL_${chainMode.toUpperCase()} in web/.env.local.` }
       : code.isLoading
-        ? { title: "Checkout contract", status: "idle", value: short(checkoutAddress), detail: "Looking it up…" }
+        ? { title: "RefundEscrow", status: "idle", value: short(escrowAddress), detail: "Looking it up…" }
         : code.data && code.data !== "0x"
-          ? { title: "Checkout contract", status: "ok", value: short(checkoutAddress), detail: "Deployed and reachable." }
-          : { title: "Checkout contract", status: "bad", value: short(checkoutAddress), detail: `No contract at this address on ${appChain.name}. Check the address in web/.env.local.` },
+          ? { title: "RefundEscrow", status: "ok", value: short(escrowAddress), detail: "Deployed and reachable." }
+          : { title: "RefundEscrow", status: "bad", value: short(escrowAddress), detail: `No contract at this address on ${appChain.name}. Check the address in web/.env.local.` },
   ];
 
   const passed = checks.filter((c) => c.status === "ok").length;
@@ -104,7 +104,7 @@ export default function SetupPage() {
         <div>
           <p className="eyebrow">Step 0 · Before you build</p>
           <h1>Is your setup ready for Aevum?</h1>
-          <p className="lede">We check your wallet, network, balances and contract, and tell you exactly what to fix.</p>
+          <p className="lede">We check your wallet, network, balances and the RefundEscrow contract, and tell you exactly what to fix.</p>
         </div>
         <div className="score" aria-live="polite">
           <span className="score-num">

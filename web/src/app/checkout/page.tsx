@@ -1,160 +1,151 @@
 "use client";
 
-import { authorizationWindow, checkoutAbi, checkoutTypedData, erc20Abi, txUrl } from "@aevum-kit/aevum";
+import { authorizationWindow, checkoutTypedData, erc20Abi, quoteDigest, txUrl } from "@aevum-kit/aevum";
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { parseUnits, type Hash, type Hex } from "viem";
+import { useState } from "react";
+import { formatUnits, isAddress, parseUnits, type Address, type Hash, type Hex } from "viem";
 import { useAccount, useConfig, useReadContract } from "wagmi";
 import { readContract, signTypedData, simulateContract, waitForTransactionReceipt, writeContract } from "wagmi/actions";
 import { CheckIcon } from "@/components/Icons";
 import { useToken } from "@/components/useToken";
-import { useNetwork } from "@/lib/network";
+import { escrowAbi } from "@/lib/abis";
 import { explain } from "@/lib/errors";
-import { demoOrder, newOrderId, orderLabel, short } from "@/lib/order";
+import { useNetwork } from "@/lib/network";
+import { orderLabel, products, REFUND_WINDOW_SECONDS, short } from "@/lib/order";
+import { quoteFromJson, type QuoteJson } from "@/lib/quoteJson";
 
 type Mode = "gasless" | "standard";
 type Phase = "idle" | "working" | "done" | "error";
 
 const STEPS: Record<Mode, { title: string; who: string }[]> = {
   gasless: [
-    { title: "Sign payment authorization", who: "EIP-3009 · your wallet signs, no gas" },
-    { title: "Relayer submits transaction", who: "payWithAuthorization · the relayer pays gas" },
-    { title: "Confirmed on Aevum", who: "The Paid event is your receipt" },
+    { title: "Get a signed price quote", who: "The shop sets price, refund window and arbiter" },
+    { title: "Sign the payment", who: "EIP-3009 · your wallet signs, no gas" },
+    { title: "Relayer submits it", who: "RefundEscrow.payWithAuthorization · the relayer pays gas" },
+    { title: "Held in escrow", who: `Refundable for ${REFUND_WINDOW_SECONDS / 60} minutes` },
   ],
   standard: [
-    { title: "Approve tUSD8", who: "approve(Checkout, exact total) · you pay gas" },
-    { title: "Pay order", who: "Checkout.pay(orderId, amount) · you pay gas" },
-    { title: "Confirmed on Aevum", who: "The Paid event is your receipt" },
+    { title: "Get a signed price quote", who: "The shop sets price, refund window and arbiter" },
+    { title: "Approve tUSD8", who: "approve(RefundEscrow, exact amount) · you pay gas" },
+    { title: "Pay into escrow", who: "RefundEscrow.pay(quote) · you pay gas" },
+    { title: "Held in escrow", who: `Refundable for ${REFUND_WINDOW_SECONDS / 60} minutes` },
   ],
 };
 
 export default function CheckoutPage() {
   const { net } = useNetwork();
-  const appChain = net.chain;
-  const checkoutAddress = net.checkout;
-  const hasExplorer = net.hasExplorer;
+  const chain = net.chain;
+  const escrow = net.escrow;
   const config = useConfig();
   const { address, isConnected, chainId } = useAccount();
-  const onChain = isConnected && chainId === appChain.id;
+  const onChain = isConnected && chainId === chain.id;
   const token = useToken();
 
+  const [productId, setProductId] = useState(products[0]!.id);
+  const product = products.find((p) => p.id === productId)!;
+  const [refundTo, setRefundTo] = useState("");
   const [mode, setMode] = useState<Mode>("gasless");
-  const [orderId, setOrderId] = useState<Hex | null>(null);
   const [step, setStep] = useState(0);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<Hash | null>(null);
-  const [block, setBlock] = useState<bigint | null>(null);
+  const [paid, setPaid] = useState<{ merchant: Address; orderId: Hex } | null>(null);
 
-  useEffect(() => setOrderId(newOrderId()), []);
-
-  const relay = useQuery({
-    queryKey: ["relay-status", appChain.id],
-    queryFn: async () => (await fetch(`/api/relay?chainId=${appChain.id}`)).json() as Promise<{ enabled: boolean; relayer: string | null }>,
+  const status = useQuery({
+    queryKey: ["shop-status", chain.id],
+    queryFn: async () => {
+      const [q, r] = await Promise.all([fetch(`/api/quote?chainId=${chain.id}`), fetch(`/api/relay?chainId=${chain.id}`)]);
+      return { shop: (await q.json()) as { enabled: boolean; merchant: Address | null }, relay: (await r.json()) as { enabled: boolean } };
+    },
   });
-  const gaslessAvailable = relay.data?.enabled ?? false;
-  useEffect(() => {
-    if (relay.data) setMode(relay.data.enabled ? "gasless" : "standard");
-  }, [relay.data]);
+  const shopOpen = status.data?.shop.enabled ?? false;
+  const gaslessAvailable = status.data?.relay.enabled ?? false;
+  const effectiveMode: Mode = gaslessAvailable ? mode : "standard";
 
   const balance = useReadContract({
     address: token.address,
     abi: erc20Abi,
     functionName: "balanceOf",
     args: address ? [address] : undefined,
-    chainId: appChain.id,
+    chainId: chain.id,
     query: { enabled: onChain && Boolean(token.address) },
   });
 
-  const amount = parseUnits(demoOrder.total, token.decimals);
+  const amount = parseUnits(product.price, token.decimals);
   const enoughBalance = balance.data === undefined || balance.data >= amount;
+  const refundToValid = refundTo.trim() === "" || isAddress(refundTo.trim());
   const busy = phase === "working";
 
-  function reset(nextMode = mode) {
-    // A paid order can't be paid again (Checkout reverts with AlreadyPaid), so start a fresh one.
-    if (phase === "done") setOrderId(newOrderId());
-    setMode(nextMode);
+  function reset() {
     setStep(0);
     setPhase("idle");
     setError(null);
     setTxHash(null);
-    setBlock(null);
+    setPaid(null);
   }
 
-  /** Stop before any signature or gas is spent if this order was already paid. */
-  async function assertUnpaid(id: Hex) {
-    if (!checkoutAddress) return;
-    const paid = await readContract(config, { address: checkoutAddress, abi: checkoutAbi, functionName: "isPaid", args: [id], chainId: appChain.id });
-    if (paid) throw new Error("This order is already paid. Start a new order.");
+  async function getQuote() {
+    const res = await fetch("/api/quote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chainId: chain.id, productId, buyer: address, refundTo: refundTo.trim() || undefined }),
+    });
+    const data = (await res.json()) as { quote?: QuoteJson; signature?: Hex; error?: string };
+    const quote = quoteFromJson(data.quote);
+    if (!res.ok || !quote || !data.signature) throw new Error(data.error ?? "The shop didn't return a quote.");
+    return { quote, quoteJson: data.quote!, quoteSig: data.signature };
   }
 
-  async function payGasless() {
-    if (!address || !checkoutAddress || !token.address || !orderId) return;
-    await assertUnpaid(orderId);
-    // 1. Sign. The nonce comes from the contract and ties this signature to this order.
-    const nonce = await readContract(config, { address: checkoutAddress, abi: checkoutAbi, functionName: "authorizationNonce", args: [orderId], chainId: appChain.id });
+  async function payGasless(): Promise<{ hash: Hash; merchant: Address; orderId: Hex }> {
+    const { quote, quoteJson, quoteSig } = await getQuote();
+    setStep(1);
+    // The EIP-3009 nonce is the quote digest: this signature can only ever pay this exact quote.
+    const nonce = quoteDigest(chain.id, escrow!, quote);
     const { validAfter, validBefore } = authorizationWindow(600);
     const signature = await signTypedData(config, {
-      account: address,
-      ...checkoutTypedData(appChain.id, token.address, { from: address, to: checkoutAddress, value: amount, validAfter, validBefore, nonce }),
+      account: address!,
+      ...checkoutTypedData(chain.id, token.address!, { from: address!, to: escrow!, value: quote.amount, validAfter, validBefore, nonce }),
     });
-    setStep(1);
-    // 2. Hand it to the relayer (web/src/app/api/relay/route.ts).
+    setStep(2);
     const res = await fetch("/api/relay", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chainId: appChain.id,
-        orderId,
-        from: address,
-        amount: amount.toString(),
-        validAfter: validAfter.toString(),
-        validBefore: validBefore.toString(),
-        signature,
-      }),
+      body: JSON.stringify({ chainId: chain.id, quote: quoteJson, quoteSig, validAfter: validAfter.toString(), validBefore: validBefore.toString(), signature }),
     });
     const data = (await res.json()) as { hash?: Hash; error?: string };
     if (!res.ok || !data.hash) throw new Error(data.error ?? "The relayer didn't accept the payment.");
-    setTxHash(data.hash);
-    setStep(2);
-    return data.hash;
+    return { hash: data.hash, merchant: quote.merchant, orderId: quote.orderId };
   }
 
-  async function payStandard() {
-    if (!address || !checkoutAddress || !token.address || !orderId) return;
-    await assertUnpaid(orderId);
-    // 1. Approve exactly the order total, never an unlimited amount.
-    const allowance = await readContract(config, { address: token.address, abi: erc20Abi, functionName: "allowance", args: [address, checkoutAddress], chainId: appChain.id });
-    if (allowance < amount) {
-      const approveHash = await writeContract(config, { address: token.address, abi: erc20Abi, functionName: "approve", args: [checkoutAddress, amount], chainId: appChain.id });
-      await waitForTransactionReceipt(config, { hash: approveHash, chainId: appChain.id });
-    }
+  async function payStandard(): Promise<{ hash: Hash; merchant: Address; orderId: Hex }> {
+    const { quote, quoteSig } = await getQuote();
     setStep(1);
-    // 2. Pay.
-    // Simulate first: a revert shows up here with its reason, before the wallet asks for gas.
-    const { request } = await simulateContract(config, { account: address, address: checkoutAddress, abi: checkoutAbi, functionName: "pay", args: [orderId, amount], chainId: appChain.id });
-    const hash = await writeContract(config, request);
-    setTxHash(hash);
+    const allowance = await readContract(config, { address: token.address!, abi: erc20Abi, functionName: "allowance", args: [address!, escrow!], chainId: chain.id });
+    if (allowance < quote.amount) {
+      // Exactly the order amount, never unlimited.
+      const approveHash = await writeContract(config, { address: token.address!, abi: erc20Abi, functionName: "approve", args: [escrow!, quote.amount], chainId: chain.id });
+      await waitForTransactionReceipt(config, { hash: approveHash, chainId: chain.id });
+    }
     setStep(2);
-    return hash;
+    const { request } = await simulateContract(config, { account: address!, address: escrow!, abi: escrowAbi, functionName: "pay", args: [quote, quoteSig], chainId: chain.id });
+    const hash = await writeContract(config, request);
+    return { hash, merchant: quote.merchant, orderId: quote.orderId };
   }
 
   async function onPay() {
-    if (phase === "done") {
-      reset();
-      return;
-    }
+    if (phase === "done") return reset();
     setError(null);
     setPhase("working");
     setStep(0);
     try {
-      const hash = mode === "gasless" ? await payGasless() : await payStandard();
-      if (!hash) throw new Error("Connect your wallet first.");
-      const receipt = await waitForTransactionReceipt(config, { hash, chainId: appChain.id });
-      if (receipt.status !== "success") throw new Error("The transaction reverted on chain. Nothing was charged.");
-      setBlock(receipt.blockNumber);
+      const r = effectiveMode === "gasless" ? await payGasless() : await payStandard();
+      setTxHash(r.hash);
       setStep(3);
+      const receipt = await waitForTransactionReceipt(config, { hash: r.hash, chainId: chain.id });
+      if (receipt.status !== "success") throw new Error("The transaction reverted on chain. Nothing was charged.");
+      setPaid({ merchant: r.merchant, orderId: r.orderId });
+      setStep(4);
       setPhase("done");
       balance.refetch();
     } catch (e) {
@@ -164,52 +155,57 @@ export default function CheckoutPage() {
   }
 
   const cta = (() => {
-    if (!isConnected) return "Connect a wallet to pay";
-    if (!onChain) return "Switch network to pay";
-    if (!checkoutAddress) return "Deploy Checkout first";
-    if (phase === "done") return "Start a new order";
-    if (phase === "error") return mode === "gasless" ? "Sign again" : "Try again";
-    if (busy) return ["Check your wallet…", mode === "gasless" ? "Waiting for relayer…" : "Check your wallet…", "Confirming…"][step] ?? "Working…";
-    return mode === "gasless" ? `Sign & pay ${demoOrder.total} ${token.symbol}` : `Approve & pay ${demoOrder.total} ${token.symbol}`;
+    if (!isConnected) return "Connect a wallet to buy";
+    if (!onChain) return "Switch network to buy";
+    if (!escrow) return "No RefundEscrow on this network";
+    if (!shopOpen) return status.isLoading ? "Checking the shop…" : "The shop is closed";
+    if (phase === "done") return "Buy something else";
+    if (phase === "error") return "Try again";
+    if (busy) return ["Getting a quote…", "Check your wallet…", effectiveMode === "gasless" ? "Waiting for the relayer…" : "Check your wallet…", "Confirming…"][step] ?? "Working…";
+    return effectiveMode === "gasless" ? `Sign & pay ${product.price} ${token.symbol}` : `Approve & pay ${product.price} ${token.symbol}`;
   })();
-  const ctaDisabled = !onChain || !checkoutAddress || busy || (!enoughBalance && phase !== "done");
+  const ctaDisabled = !onChain || !escrow || !shopOpen || busy || !refundToValid || (!enoughBalance && phase !== "done");
 
   return (
     <main className="shell">
       <div className="page-head">
         <div>
-          <p className="eyebrow">Example · Checkout.sol</p>
-          <h1>Pay with tUSD8</h1>
-          <p className="lede">A neutral checkout you can turn into an invoice, a payroll run or a crowdfund pledge. Try both payment modes.</p>
+          <p className="eyebrow">Shop · RefundEscrow</p>
+          <h1>Pay, with an undo button</h1>
+          <p className="lede">
+            Your payment waits in escrow for {REFUND_WINDOW_SECONDS / 60} minutes. If the order is wrong (or your AI agent bought the wrong thing), dispute it and get your money
+            back. The shop can still be paid out at once by the advance pool.
+          </p>
         </div>
       </div>
 
       <div className="row">
-        <section className="card stack" aria-label="Order" style={{ flex: "1 1 340px" }}>
-          <div className="check-top" style={{ alignItems: "baseline" }}>
-            <h2>Order</h2>
-            <span className="mono" style={{ color: "var(--text-muted)" }}>{orderId ? orderLabel(orderId) : "…"}</span>
-          </div>
-          <div className="lines">
-            {demoOrder.lines.map((l, i) => (
-              <div key={l.label} className={`line ${i > 0 ? "muted" : ""}`}>
-                <span>{l.label}</span>
-                <span className="num">{l.amount}</span>
-              </div>
+        <section className="card stack" aria-label="Product" style={{ flex: "1 1 340px" }}>
+          <h2>Choose a product</h2>
+          <div className="modes" role="radiogroup" aria-label="Product">
+            {products.map((p) => (
+              <button key={p.id} type="button" role="radio" className="mode" aria-checked={productId === p.id} disabled={busy} onClick={() => { setProductId(p.id); if (phase === "done") reset(); }}>
+                <span className="mode-top">
+                  {p.name}
+                  <span className="tag">{p.price} {token.symbol}</span>
+                </span>
+                <span className="mode-desc">{p.detail}</span>
+              </button>
             ))}
-            <div className="rule" />
-            <div className="line" style={{ alignItems: "baseline" }}>
-              <span style={{ fontWeight: 600 }}>Total</span>
-              <span className="total">
-                {demoOrder.total} <small>{token.symbol}</small>
-              </span>
-            </div>
           </div>
+          <label className="stack" style={{ gap: 6 }}>
+            <span style={{ fontWeight: 600, fontSize: 14 }}>Refund to (optional)</span>
+            <input className="field" placeholder={address ? `Default: your wallet ${short(address)}` : "0x… (default: the paying wallet)"} value={refundTo} onChange={(e) => setRefundTo(e.target.value)} disabled={busy} spellCheck={false} />
+            <span className="fine">For an AI agent paying from its own wallet: put the owner&apos;s address here, so refunds go to the human, not the agent.</span>
+            {!refundToValid && <span className="fine" style={{ color: "var(--bad)" }}>That isn&apos;t a valid address.</span>}
+          </label>
           <dl className="kv" style={{ fontSize: 13 }}>
-            <dt>Checkout</dt>
-            <dd>{checkoutAddress ? short(checkoutAddress) : "not deployed"}</dd>
+            <dt>Escrow</dt>
+            <dd>{escrow ? short(escrow) : "not deployed"}</dd>
+            <dt>Shop</dt>
+            <dd>{status.data?.shop.merchant ? short(status.data.shop.merchant) : "closed"}</dd>
             <dt>Your balance</dt>
-            <dd>{balance.data !== undefined ? `${(Number(balance.data) / 10 ** token.decimals).toFixed(2)} ${token.symbol}` : "—"}</dd>
+            <dd>{balance.data !== undefined ? `${formatUnits(balance.data, token.decimals)} ${token.symbol}` : "-"}</dd>
           </dl>
         </section>
 
@@ -217,19 +213,11 @@ export default function CheckoutPage() {
           <div className="modes" role="radiogroup" aria-label="Payment mode">
             {(
               [
-                { id: "gasless", title: "Gasless", tag: "EIP-3009", desc: gaslessAvailable ? "Sign once. A relayer submits it. You need no tQDAY." : "Off: set RELAYER_PRIVATE_KEY in web/.env.local to enable." },
-                { id: "standard", title: "Standard", tag: "approve + pay", desc: "Two wallet transactions. You pay gas in tQDAY." },
+                { id: "gasless", title: "Gasless", tag: "EIP-3009", desc: gaslessAvailable ? "Sign once. A relayer submits it. You need no tQDAY." : "Off on this server (no relayer configured)." },
+                { id: "standard", title: "With gas", tag: "approve + pay", desc: "Two wallet transactions. You pay gas in tQDAY." },
               ] as const
             ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                role="radio"
-                className="mode"
-                aria-checked={mode === m.id}
-                disabled={busy || (m.id === "gasless" && !gaslessAvailable)}
-                onClick={() => reset(m.id)}
-              >
+              <button key={m.id} type="button" role="radio" className="mode" aria-checked={effectiveMode === m.id} disabled={busy || (m.id === "gasless" && !gaslessAvailable)} onClick={() => { setMode(m.id); reset(); }}>
                 <span className="mode-top">
                   {m.title}
                   <span className="tag">{m.tag}</span>
@@ -240,7 +228,7 @@ export default function CheckoutPage() {
           </div>
 
           <ol className="steps">
-            {STEPS[mode].map((s, i) => {
+            {STEPS[effectiveMode].map((s, i) => {
               const done = step > i;
               const active = busy && step === i;
               return (
@@ -262,7 +250,7 @@ export default function CheckoutPage() {
             <div className="notice warn" role="status">
               <strong>Not enough {token.symbol}</strong>
               <span>
-                This order needs {demoOrder.total} {token.symbol}. See the <Link href="/">Setup</Link> page for how to get test tokens.
+                This costs {product.price} {token.symbol}. The <Link href="/">Setup</Link> page shows how to get test tokens.
               </span>
             </div>
           )}
@@ -274,20 +262,17 @@ export default function CheckoutPage() {
             </div>
           )}
 
-          {phase === "done" && orderId && txHash && (
+          {phase === "done" && paid && (
             <div className="notice good" role="status">
               <div className="row-between">
-                <strong>
-                  Paid {demoOrder.total} {token.symbol}
-                  {block !== null ? ` · confirmed in block ${block.toLocaleString("en-US")}` : ""}
-                </strong>
+                <strong>Paid {product.price} {token.symbol} into escrow · order {orderLabel(paid.orderId)}</strong>
                 <span style={{ display: "flex", gap: 16 }}>
-                  {hasExplorer && (
+                  {net.hasExplorer && txHash && (
                     <a href={txUrl(txHash)} target="_blank" rel="noreferrer">
                       Explorer
                     </a>
                   )}
-                  <Link href={`/receipts/${orderId}?tx=${txHash}&chain=${appChain.id}`}>View receipt</Link>
+                  <Link href={`/orders/${paid.orderId}?m=${paid.merchant}`}>Open order (undo button)</Link>
                 </span>
               </div>
             </div>
@@ -297,9 +282,9 @@ export default function CheckoutPage() {
             {cta}
           </button>
           <p className="fine">
-            {mode === "gasless"
-              ? "The signature is valid for 10 minutes, for this exact amount, and only for this order."
-              : "The approval is for the exact order total, never unlimited."}
+            {effectiveMode === "gasless"
+              ? "Your signature is bound to this exact quote (price, refund window, arbiter, refund address) and expires in 10 minutes."
+              : "The approval is for the exact amount, never unlimited."}
           </p>
         </section>
       </div>

@@ -9,7 +9,8 @@
     "pay-gasless": "tsx --env-file-if-exists=.env src/pay-gasless.ts",
     "read-payments": "tsx --env-file-if-exists=.env src/read-payments.ts",
     "typecheck": "tsc --noEmit",
-    "gen-quote-vector": "tsx src/gen-quote-vector.ts"
+    "gen-quote-vector": "tsx src/gen-quote-vector.ts",
+    "agent-buy": "tsx --env-file-if-exists=.env src/agent-buy.ts"
   },
   "dependencies": {
     "@aevum-kit/aevum": "workspace:*",
