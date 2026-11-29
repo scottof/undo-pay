@@ -23,6 +23,7 @@ Payments, with Native AI Assistants.
 | | |
 |---|---|
 | Live app | **https://undo-pay.vercel.app** (Shop, Merchant, Pool) |
+| Demo video (3 min) | **https://undo-pay.vercel.app/undo-pay-demo.mp4** (file: [`web/public/undo-pay-demo.mp4`](web/public/undo-pay-demo.mp4), script: [docs/video-script.md](docs/video-script.md)) |
 | Network | QDay Aevum testnet, chain `44005` |
 | RefundEscrow | [`0x7309a6e569493a7f65dE114eEc6B84533ca6e010`](https://explorer-test.qday.info/address/0x7309a6e569493a7f65dE114eEc6B84533ca6e010) |
 | AdvancePool | [`0x212eaf9955E8d816B6D31964e88BFC38AE27ce62`](https://explorer-test.qday.info/address/0x212eaf9955E8d816B6D31964e88BFC38AE27ce62) |
